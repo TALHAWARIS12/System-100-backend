@@ -1,6 +1,9 @@
 const { Trade, User } = require('../models');
+const cache = require('../services/redisCache');
 const logger = require('../utils/logger');
 const { Op } = require('sequelize');
+
+let tradesCacheVersion = 1;
 
 // @desc    Get all trades (visible only)
 // @route   GET /api/trades
@@ -8,6 +11,11 @@ const { Op } = require('sequelize');
 exports.getTrades = async (req, res, next) => {
   try {
     const { status, asset, category, timeframe, limit = 50 } = req.query;
+    const cacheKey = `trades:v${tradesCacheVersion}:${status || 'all'}:${asset || 'all'}:${category || 'all'}:${timeframe || 'all'}:${limit}`;
+    const cached = await cache.get(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
+    }
 
     const where = { isVisible: true };
     if (status) where.status = status;
@@ -29,11 +37,14 @@ exports.getTrades = async (req, res, next) => {
       limit: parseInt(limit)
     });
 
-    res.status(200).json({
+    const payload = {
       success: true,
       count: trades.length,
       trades
-    });
+    };
+    await cache.set(cacheKey, payload, 20);
+
+    res.status(200).json(payload);
   } catch (error) {
     logger.error('Get trades error:', error);
     next(error);
@@ -135,6 +146,7 @@ exports.createTrade = async (req, res, next) => {
       status: 'active'
     });
 
+    tradesCacheVersion++;
     res.status(201).json({
       success: true,
       trade
@@ -165,6 +177,7 @@ exports.updateTrade = async (req, res, next) => {
     }
 
     await trade.update(req.body);
+    tradesCacheVersion++;
 
     res.status(200).json({
       success: true,
@@ -196,6 +209,7 @@ exports.deleteTrade = async (req, res, next) => {
     }
 
     await trade.destroy();
+    tradesCacheVersion++;
 
     res.status(200).json({
       success: true,
@@ -234,6 +248,7 @@ exports.closeTrade = async (req, res, next) => {
       pips,
       closedAt: new Date()
     });
+    tradesCacheVersion++;
 
     res.status(200).json({
       success: true,

@@ -30,8 +30,31 @@ class MarketDataService {
     this.isRunning = false;
     // Redis client (optional, set via setRedis)
     this.redis = null;
-    // Cache TTL: 10 minutes to match scan frequency
-    this.cacheTTL = 10 * 60;
+    // Cache TTL: 15 minutes to match scan frequency & reduce DB load
+    this.cacheTTL = 15 * 60;
+    // Throttle DB writes per asset (MarketData / Candle aggregation)
+    this.lastDbTickWrite = new Map();
+    this.dbTickWriteIntervalMs = 15 * 60 * 1000;
+  }
+
+  /**
+   * Get active DataSources with 5-minute in-memory/Redis cache
+   */
+  async getActiveDataSources() {
+    const cacheKey = 'datasources:active';
+    const cached = await cache.get(cacheKey);
+    if (cached && Array.isArray(cached) && cached.length > 0) {
+      return cached;
+    }
+
+    const sources = await DataSource.findAll({
+      where: { isActive: true },
+      order: [['priority', 'ASC']]
+    });
+
+    // Only cache plain JSON snapshots for read-only lookups when needed;
+    // fetchAll mutates source usageCount so keep full Sequelize instances for fetchAll
+    return sources;
   }
 
   /**
@@ -435,18 +458,30 @@ class MarketDataService {
     const prev = this.priceCache.get(asset);
     const change24h = prev ? ((price - prev.price) / prev.price) * 100 : 0;
 
-    // 2. Store in database (only for fresh data, not cached)
+    // 2. Store in database (throttled per asset to avoid excessive Postgres writes)
     if (!isCached) {
-      await MarketData.create({
-        asset,
-        price,
-        bid: bid || null,
-        ask: ask || null,
-        volume: volume || 0,
-        change24h,
-        source: source || 'unknown',
-        fetchedAt: new Date(timestamp || Date.now())
-      });
+      const nowMs = Date.now();
+      const lastWrite = this.lastDbTickWrite.get(asset) || 0;
+      if (nowMs - lastWrite >= this.dbTickWriteIntervalMs) {
+        this.lastDbTickWrite.set(asset, nowMs);
+        await MarketData.create({
+          asset,
+          price,
+          bid: bid || null,
+          ask: ask || null,
+          volume: volume || 0,
+          change24h,
+          source: source || 'unknown',
+          fetchedAt: new Date(timestamp || nowMs)
+        });
+
+        // 6. Aggregate into candle (1h timeframe) on the same throttled cadence
+        await this.aggregateCandle(asset, '1h', {
+          price,
+          volume: volume || 0,
+          timestamp: timestamp || nowMs
+        });
+      }
     }
 
     // 3. Update in-memory cache
@@ -482,13 +517,6 @@ class MarketDataService {
       high24h: cacheEntry.high24h,
       low24h: cacheEntry.low24h,
       timestamp: Date.now()
-    });
-
-    // 6. Aggregate into candle (1h timeframe)
-    await this.aggregateCandle(asset, '1h', {
-      price,
-      volume: volume || 0,
-      timestamp: timestamp || Date.now()
     });
   }
 
@@ -551,6 +579,7 @@ class MarketDataService {
         updateOnDuplicate: ['open', 'high', 'low', 'close', 'volume', 'isClosed', 'source'],
         ignoreDuplicates: false
       });
+      await cache.set(`candles:${asset}:${timeframe}:100`, candles.slice(-100), 15 * 60);
       logger.info(`MarketDataService: Stored ${records.length} candles for ${asset} ${timeframe}`);
       return records.length;
     } catch (e) {
@@ -611,6 +640,11 @@ class MarketDataService {
   async getCandles(asset, timeframe, limit = 100) {
     try {
       const isIdx = this.isIndexAsset(asset);
+      const cacheKey = `candles:${asset}:${timeframe}:${limit}`;
+      const cachedCandles = await cache.get(cacheKey);
+      if (cachedCandles && Array.isArray(cachedCandles) && cachedCandles.length >= 30) {
+        return cachedCandles;
+      }
 
       // 1. Check existing candles in DB (ensure price is reasonable if index)
       let dbCandles = await Candle.findAll({
@@ -624,7 +658,7 @@ class MarketDataService {
         const sampleClose = parseFloat(dbCandles[0].close);
         if (!isIdx || sampleClose > 1000) {
           // Return chronological order (oldest to newest)
-          return dbCandles.reverse().map(c => ({
+          const formatted = dbCandles.reverse().map(c => ({
             time: new Date(c.openTime).getTime(),
             open: parseFloat(c.open),
             high: parseFloat(c.high),
@@ -632,6 +666,8 @@ class MarketDataService {
             close: parseFloat(c.close),
             volume: parseFloat(c.volume || 0)
           }));
+          await cache.set(cacheKey, formatted, 15 * 60);
+          return formatted;
         }
       }
 
@@ -639,7 +675,8 @@ class MarketDataService {
       if (isIdx) {
         const indexCandles = await this.fetchIndexCandles(asset, timeframe, Math.max(limit, 60));
         if (indexCandles && indexCandles.length >= 15) {
-          await this.storeCandleBatch(asset, timeframe, indexCandles, 'yahoo-finance').catch(() => {});
+          await this.storeCandleBatch(asset, timeframe, indexCandles.slice(-20), 'yahoo-finance').catch(() => {});
+          await cache.set(cacheKey, indexCandles, 15 * 60);
           return indexCandles;
         }
       }
@@ -647,7 +684,8 @@ class MarketDataService {
       // 3. Fetch fresh candles from TwelveData
       const fetched = await this.fetchCandlesFromDataSource(asset, timeframe, Math.max(limit, 60));
       if (fetched && fetched.length >= 30) {
-        await this.storeCandleBatch(asset, timeframe, fetched, 'twelvedata').catch(() => {});
+        await this.storeCandleBatch(asset, timeframe, fetched.slice(-20), 'twelvedata').catch(() => {});
+        await cache.set(cacheKey, fetched, 15 * 60);
         return fetched;
       }
 
@@ -819,12 +857,14 @@ class MarketDataService {
   }
 
   /**
-   * Clean old market data (keep 7 days of ticks, 90 days of candles)
+   * Clean old market data (keep 2 days of ticks, 30 days of candles, prune old scanner rows)
    */
   async cleanOldData() {
     try {
-      const tickCutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-      const candleCutoff = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+      const { ScannerResult, Signal } = require('../models');
+      const tickCutoff = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+      const candleCutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const signalCutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
 
       const deletedTicks = await MarketData.destroy({
         where: { fetchedAt: { [Op.lt]: tickCutoff } }
@@ -834,7 +874,26 @@ class MarketDataService {
         where: { openTime: { [Op.lt]: candleCutoff } }
       });
 
-      logger.info(`MarketDataService cleanup: ${deletedTicks} ticks, ${deletedCandles} candles removed`);
+      const deletedScannerResults = await ScannerResult.destroy({
+        where: {
+          [Op.or]: [
+            { expiresAt: { [Op.lt]: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
+            { createdAt: { [Op.lt]: signalCutoff } }
+          ]
+        }
+      }).catch(() => 0);
+
+      const deletedSignals = await Signal.destroy({
+        where: {
+          source: { [Op.in]: ['scanner', 'gold-scanner'] },
+          [Op.or]: [
+            { expiresAt: { [Op.lt]: new Date(Date.now() - 48 * 60 * 60 * 1000) } },
+            { createdAt: { [Op.lt]: signalCutoff } }
+          ]
+        }
+      }).catch(() => 0);
+
+      logger.info(`MarketDataService cleanup: ${deletedTicks} ticks, ${deletedCandles} candles, ${deletedScannerResults} scanner results, ${deletedSignals} old scanner signals removed`);
     } catch (error) {
       logger.error('MarketDataService cleanup error:', error.message);
     }

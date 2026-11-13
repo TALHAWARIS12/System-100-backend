@@ -24,73 +24,65 @@ class BackgroundScannerJob {
   }
 
   /**
-   * Start staggered background schedules
+   * Start consolidated background schedules.
+   * Consolidating market data, gold scan, and multi-asset scan into a single
+   * periodic burst (default every 20 minutes) lets Neon Postgres auto-suspend
+   * between cycles instead of staying active 24/7.
    */
   startSchedules() {
-    logger.info('⏰ BackgroundScannerJob: Initializing staggered background scan schedules...');
+    const intervalMinutes = Math.max(10, parseInt(process.env.SCAN_INTERVAL_MINUTES, 10) || 20);
+    const cronExpr = `*/${intervalMinutes} * * * *`;
+    logger.info(`⏰ BackgroundScannerJob: Initializing consolidated scan schedule (every ${intervalMinutes} min)...`);
 
     // Run immediate initial scan pass on startup so prices and trades are ready immediately
     setTimeout(async () => {
-      try {
-        logger.info('🚀 BackgroundScannerJob: Running initial startup scan pass...');
-        await cryptoMarketService.fetchAllCryptoPrices();
-        await goldScannerService.scan();
-        await multiAssetService.scanAllAssets();
-      } catch (err) {
-        logger.warn('Startup scan pass warning:', err.message);
-      }
-    }, 2000);
+      await this.runCoordinatedCycle('startup');
+    }, 3000);
 
-    // 1. Market Data Fetcher — Runs every 5 minutes (offset at :00, :05, :10...)
-    const marketTask = cron.schedule('*/5 * * * *', async () => {
-      if (this.isMarketDataFetching) return;
-      this.isMarketDataFetching = true;
-      try {
-        await marketDataService.fetchAll();
-        await cryptoMarketService.fetchAllCryptoPrices();
-      } catch (err) {
-        logger.error('Background market data fetch error:', err.message);
-      } finally {
-        this.isMarketDataFetching = false;
-      }
+    // Consolidated Market + Gold + Multi-Asset cycle
+    const coordinatedTask = cron.schedule(cronExpr, async () => {
+      await this.runCoordinatedCycle('scheduled');
     });
-    this.cronTasks.push(marketTask);
+    this.cronTasks.push(coordinatedTask);
 
-    // 2. Gold Scanner Cycle — Runs every 10 minutes (offset at :02, :12, :22...)
-    const goldTask = cron.schedule('2-59/10 * * * *', async () => {
-      if (this.isGoldScanning) {
-        logger.debug('BackgroundScannerJob: Skipping Gold Scan — previous run active');
-        return;
-      }
-      this.isGoldScanning = true;
-      try {
-        await goldScannerService.scan();
-      } catch (err) {
-        logger.error('Background Gold Scan error:', err.message);
-      } finally {
-        this.isGoldScanning = false;
-      }
-    });
-    this.cronTasks.push(goldTask);
+    logger.info('🚀 BackgroundScannerJob: Consolidated background job scheduled successfully.');
+  }
 
-    // 3. Multi-Asset Hub Cycle — Runs every 15 minutes (offset at :04, :19, :34, :49...)
-    const multiAssetTask = cron.schedule('4,19,34,49 * * * *', async () => {
-      if (this.isMultiAssetScanning) {
-        logger.debug('BackgroundScannerJob: Skipping Multi-Asset Scan — previous run active');
-        return;
-      }
-      this.isMultiAssetScanning = true;
-      try {
-        await multiAssetService.scanAllAssets();
-      } catch (err) {
-        logger.error('Background Multi-Asset Scan error:', err.message);
-      } finally {
-        this.isMultiAssetScanning = false;
-      }
-    });
-    this.cronTasks.push(multiAssetTask);
+  /**
+   * Run market data fetch, gold scan, and multi-asset scan in one coordinated burst
+   * so all DB work happens together and Neon can idle-suspend afterwards.
+   */
+  async runCoordinatedCycle(trigger = 'scheduled') {
+    if (this.isMarketDataFetching || this.isGoldScanning || this.isMultiAssetScanning) {
+      logger.debug(`BackgroundScannerJob: Skipping ${trigger} cycle — previous run still active`);
+      return;
+    }
 
-    logger.info('🚀 BackgroundScannerJob: All background jobs scheduled successfully.');
+    this.isMarketDataFetching = true;
+    this.isGoldScanning = true;
+    this.isMultiAssetScanning = true;
+
+    try {
+      logger.info(`🚀 BackgroundScannerJob: Running ${trigger} scan cycle...`);
+      await marketDataService.fetchAll().catch(err =>
+        logger.warn('Market data cycle warning:', err.message)
+      );
+      await cryptoMarketService.fetchAllCryptoPrices().catch(err =>
+        logger.warn('Crypto price cycle warning:', err.message)
+      );
+      await goldScannerService.scan().catch(err =>
+        logger.warn('Gold scan cycle warning:', err.message)
+      );
+      await multiAssetService.scanAllAssets().catch(err =>
+        logger.warn('Multi-asset scan cycle warning:', err.message)
+      );
+    } catch (err) {
+      logger.error(`BackgroundScannerJob (${trigger}) error:`, err.message);
+    } finally {
+      this.isMarketDataFetching = false;
+      this.isGoldScanning = false;
+      this.isMultiAssetScanning = false;
+    }
   }
 
   /**

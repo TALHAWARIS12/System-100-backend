@@ -42,21 +42,41 @@ class MultiAssetService {
     logger.info('🌐 MultiAssetService: Starting multi-asset scan cycle...');
     const summary = { generated: 0, skippedLowConfidence: 0, duplicates: 0 };
 
-    for (const [category, assets] of Object.entries(this.categories)) {
-      for (const asset of assets) {
-        for (const timeframe of this.timeframes) {
-          try {
-            const res = await this.scanAssetTimeframe(asset, category, timeframe);
-            if (res) {
-              if (res.signal) summary.generated++;
-              if (res.lowConfidence) summary.skippedLowConfidence++;
-              if (res.duplicate) summary.duplicates++;
+    // Prefetch recent signals once per cycle to avoid 100+ individual deduplication queries
+    const { Op } = require('sequelize');
+    const windowStart = new Date(Date.now() - this.dedupWindowMinutes * 60 * 1000);
+    const recentRows = await Signal.findAll({
+      where: { publishedAt: { [Op.gt]: windowStart } },
+      attributes: ['asset', 'direction', 'timeframe'],
+      raw: true
+    }).catch(() => []);
+    this._cycleRecentSignals = new Set(
+      recentRows.map(r => `${r.asset}|${r.direction}|${r.timeframe}`)
+    );
+
+    try {
+      for (const [category, assets] of Object.entries(this.categories)) {
+        for (const asset of assets) {
+          for (const timeframe of this.timeframes) {
+            try {
+              const res = await this.scanAssetTimeframe(asset, category, timeframe);
+              if (res) {
+                if (res.signal) summary.generated++;
+                if (res.lowConfidence) summary.skippedLowConfidence++;
+                if (res.duplicate) summary.duplicates++;
+              }
+            } catch (err) {
+              logger.warn(`MultiAssetService error scanning ${asset} ${timeframe}: ${err.message}`);
             }
-          } catch (err) {
-            logger.warn(`MultiAssetService error scanning ${asset} ${timeframe}: ${err.message}`);
           }
         }
       }
+    } finally {
+      this._cycleRecentSignals = null;
+    }
+
+    if (summary.generated > 0) {
+      await cache.del('signals:active:default').catch(() => {});
     }
 
     logger.info(`🌐 MultiAssetService: Scan complete — ${summary.generated} signals generated, ${summary.skippedLowConfidence} filtered (<75%), ${summary.duplicates} duplicates suppressed.`);
@@ -238,6 +258,13 @@ class MultiAssetService {
    * Check for duplicate signals within 30 minutes
    */
   async isDuplicateSignal(asset, direction, timeframe, entry) {
+    const key = `${asset}|${direction}|${timeframe}`;
+    if (this._cycleRecentSignals) {
+      if (this._cycleRecentSignals.has(key)) return true;
+      this._cycleRecentSignals.add(key);
+      return false;
+    }
+
     const windowStart = new Date(Date.now() - this.dedupWindowMinutes * 60 * 1000);
     const existing = await Signal.findOne({
       where: {
@@ -245,7 +272,8 @@ class MultiAssetService {
         direction,
         timeframe,
         publishedAt: { [require('sequelize').Op.gt]: windowStart }
-      }
+      },
+      attributes: ['id']
     });
 
     return !!existing;
@@ -269,6 +297,10 @@ class MultiAssetService {
    * Get active signals with optional filters
    */
   async getActiveSignals({ category, timeframe, pair, limit = 50 } = {}) {
+    const cacheKey = `signals:active:${category || 'all'}:${timeframe || 'all'}:${pair || 'all'}:${limit}`;
+    const cached = await cache.get(cacheKey);
+    if (cached) return cached;
+
     const { Op } = require('sequelize');
     const where = {};
 
@@ -295,11 +327,13 @@ class MultiAssetService {
       limit: parseInt(limit, 10)
     });
 
-    return signals.map(s => {
+    const mapped = signals.map(s => {
       const item = s.toJSON ? s.toJSON() : { ...s };
       item.category = this.getAssetCategory(item.asset);
       return item;
     });
+    await cache.set(cacheKey, mapped, 30);
+    return mapped;
   }
 }
 

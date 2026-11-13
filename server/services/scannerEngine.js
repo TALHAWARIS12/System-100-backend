@@ -146,10 +146,24 @@ class ScannerEngine {
         }
       }
 
-      // 2. Fast path for cached candles in DB (if stored within the last 4 hours)
+      // 2. Fast path for cached candles (in-memory/Redis first, then DB)
       try {
         const tfMap = { '15min': '15m', '15m': '15m', '1h': '1h', '60min': '1h', '4h': '4h', '240min': '4h', '1d': '1d', 'daily': '1d', '1day': '1d' };
         const cleanTf = tfMap[timeframe] || timeframe;
+        const cache = require('./redisCache');
+        const memCandles = await cache.get(`candles:${pair}:${cleanTf}:100`);
+        if (memCandles && Array.isArray(memCandles) && memCandles.length >= 30) {
+          const candles = memCandles.map(c => ({
+            timestamp: new Date(c.time).toISOString(),
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            volume: c.volume || 0
+          }));
+          return this.calculateIndicators(candles, pair, timeframe);
+        }
+
         const dbCandles = await Candle.findAll({
           where: { asset: pair, timeframe: cleanTf },
           order: [['openTime', 'DESC']],

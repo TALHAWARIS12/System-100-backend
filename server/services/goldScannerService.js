@@ -21,6 +21,7 @@ class GoldScannerService {
     this.lastPrices = [];
     this.indicators = {};
     this.isRunning = false;
+    this.lastDbCandleWriteAt = 0;
 
     // Initialize rate limiters for free APIs
     rateLimiter.registerProvider('paxg-gold', 1200, 60 * 1000, 3);
@@ -419,11 +420,17 @@ class GoldScannerService {
   }
 
   /**
-   * Store fetched candles in the Candle model for persistence
+   * Store fetched candles in the Candle model for persistence (throttled to reduce DB writes)
    */
   async storeCandlesBatch(candles, timeframe = '5m') {
     try {
-      const records = candles.map(c => ({
+      const nowMs = Date.now();
+      if (nowMs - this.lastDbCandleWriteAt < 30 * 60 * 1000) {
+        return;
+      }
+      this.lastDbCandleWriteAt = nowMs;
+
+      const records = candles.slice(-10).map(c => ({
         asset: this.pair,
         timeframe,
         open: c.open,

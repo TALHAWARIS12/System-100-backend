@@ -12,14 +12,16 @@ async function initDatabase() {
   try {
     logger.info('🔧 Starting database initialization...');
 
-    // Sync all models with database (add missing columns)
-    logger.info('📊 Syncing database schema...');
-    await DataSource.sync({ alter: true });
-    await ScannerConfig.sync({ alter: true });
-    await ScannerResult.sync({ alter: true });
-    await Signal.sync({ alter: true });
-    await Candle.sync({ alter: true });
-    logger.info('✅ Database schema synced');
+    // Sync schemas only when explicitly requested (startup already runs sequelize.sync())
+    if (process.env.DB_SYNC_ALTER === 'true') {
+      logger.info('📊 Syncing database schema (alter)...');
+      await DataSource.sync({ alter: true });
+      await ScannerConfig.sync({ alter: true });
+      await ScannerResult.sync({ alter: true });
+      await Signal.sync({ alter: true });
+      await Candle.sync({ alter: true });
+      logger.info('✅ Database schema synced');
+    }
 
     // Initialize system data sources (permanent, non-removeable)
     await initializeSystemDataSources();
@@ -293,6 +295,15 @@ async function initializeFreeAPIs() {
 
 async function ensureUserCascadeConstraints() {
   try {
+    const [existing] = await sequelize.query(
+      `SELECT delete_rule FROM information_schema.referential_constraints WHERE constraint_name = 'ChatMessages_userId_fkey' LIMIT 1`,
+      { type: sequelize.QueryTypes.SELECT }
+    );
+    if (existing && existing.delete_rule === 'CASCADE') {
+      logger.info('✅ User cascade foreign key constraints already verified');
+      return;
+    }
+
     const commands = [
       `ALTER TABLE "ChatMessages" DROP CONSTRAINT IF EXISTS "ChatMessages_userId_fkey";`,
       `ALTER TABLE "ChatMessages" ADD CONSTRAINT "ChatMessages_userId_fkey" FOREIGN KEY ("userId") REFERENCES "Users"("id") ON DELETE CASCADE;`,

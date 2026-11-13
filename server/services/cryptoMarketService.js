@@ -29,6 +29,8 @@ class CryptoMarketService {
     this.priceCache = new Map();
     this.isRunning = false;
     this.cacheTTL = 300; // 5 minutes cache
+    this.lastDbTickWrite = new Map();
+    this.lastDbCandleWrite = new Map();
   }
 
   /**
@@ -84,17 +86,22 @@ class CryptoMarketService {
       this.priceCache.set(symbol, data);
       await cache.set(cacheKey, data, this.cacheTTL);
 
-      // Store in MarketData table
-      await MarketData.create({
-        asset: symbol,
-        price: data.price,
-        bid: data.bid || data.price,
-        ask: data.ask || data.price,
-        volume: data.volume || 0,
-        change24h: data.change24h || 0,
-        source: data.source,
-        fetchedAt: new Date()
-      }).catch(err => logger.debug('MarketData store silent error:', err.message));
+      // Throttle MarketData DB writes to at most once every 30 minutes per symbol
+      const nowMs = Date.now();
+      const lastWrite = this.lastDbTickWrite.get(symbol) || 0;
+      if (nowMs - lastWrite >= 30 * 60 * 1000) {
+        this.lastDbTickWrite.set(symbol, nowMs);
+        await MarketData.create({
+          asset: symbol,
+          price: data.price,
+          bid: data.bid || data.price,
+          ask: data.ask || data.price,
+          volume: data.volume || 0,
+          change24h: data.change24h || 0,
+          source: data.source,
+          fetchedAt: new Date()
+        }).catch(err => logger.debug('MarketData store silent error:', err.message));
+      }
 
       // Broadcast update via WebSocket
       wsService.broadcastMarketData(symbol, {
@@ -206,6 +213,11 @@ class CryptoMarketService {
       'daily': '1d'
     };
     const interval = tfMap[timeframe] || '1h';
+    const candleCacheKey = `crypto-candles:${symbol}:${timeframe}:${limit}`;
+    const cachedCandles = await cache.get(candleCacheKey);
+    if (cachedCandles && Array.isArray(cachedCandles) && cachedCandles.length >= 30) {
+      return cachedCandles;
+    }
 
     try {
       const res = await axios.get('https://api.binance.com/api/v3/klines', {
@@ -227,9 +239,17 @@ class CryptoMarketService {
           volume: parseFloat(k[5])
         }));
 
-        // Cache candles to DB asynchronously
-        const marketDataService = require('./marketDataService');
-        marketDataService.storeCandleBatch(symbol, timeframe, candles, 'binance').catch(() => {});
+        await cache.set(candleCacheKey, candles, 15 * 60);
+
+        // Throttle DB candle persistence to once per 60 minutes per pair/timeframe (latest 10 candles only)
+        const dbKey = `${symbol}:${timeframe}`;
+        const nowMs = Date.now();
+        const lastDbWrite = this.lastDbCandleWrite.get(dbKey) || 0;
+        if (nowMs - lastDbWrite >= 60 * 60 * 1000) {
+          this.lastDbCandleWrite.set(dbKey, nowMs);
+          const marketDataService = require('./marketDataService');
+          marketDataService.storeCandleBatch(symbol, timeframe, candles.slice(-10), 'binance').catch(() => {});
+        }
         return candles;
       }
     } catch (err) {

@@ -28,6 +28,14 @@ const protect = async (req, res, next) => {
 
       next();
     } catch (error) {
+      if (error.name === 'TokenExpiredError' || error.name === 'JsonWebTokenError') {
+        logger.debug(`Auth token rejected (${error.name}): ${error.message}`);
+        return res.status(401).json({
+          success: false,
+          code: error.name === 'TokenExpiredError' ? 'TOKEN_EXPIRED' : 'TOKEN_INVALID',
+          message: error.name === 'TokenExpiredError' ? 'Not authorized, token expired' : 'Not authorized, token failed'
+        });
+      }
       logger.error('Token verification failed:', error);
       return res.status(401).json({ success: false, message: 'Not authorized, token failed' });
     }

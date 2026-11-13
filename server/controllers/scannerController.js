@@ -1,5 +1,6 @@
-const { ScannerResult, ScannerConfig } = require('../models');
+const { ScannerResult, ScannerConfig, Signal } = require('../models');
 const scannerEngine = require('../services/scannerEngine');
+const cache = require('../services/redisCache');
 const logger = require('../utils/logger');
 const { Op } = require('sequelize');
 
@@ -9,8 +10,17 @@ const { Op } = require('sequelize');
 exports.getResults = async (req, res, next) => {
   try {
     const { pair, timeframe, limit = 50 } = req.query;
+    const cacheKey = `scanner:results:${pair || 'all'}:${timeframe || 'all'}:${limit}`;
+    const cached = await cache.get(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
+    }
 
-    const where = { isActive: true };
+    const now = new Date();
+    const where = {
+      isActive: true,
+      [Op.or]: [{ expiresAt: null }, { expiresAt: { [Op.gt]: now } }]
+    };
     if (pair) {
       where.pair = { [Op.iLike]: `%${pair.trim()}%` };
     }
@@ -19,14 +29,7 @@ exports.getResults = async (req, res, next) => {
       where.timeframe = { [Op.in]: [tfNorm, timeframe] };
     }
 
-    // Clean up expired signals (keep signals with null expiresAt or future expiresAt)
-    await ScannerResult.destroy({
-      where: {
-        expiresAt: { [Op.lt]: new Date() }
-      }
-    });
-
-    // Fetch signals with normal limit
+    // Fetch signals with normal limit (expired rows are cleaned up by 6h cron)
     let results = await ScannerResult.findAll({
       where,
       order: [['createdAt', 'DESC']],
@@ -84,11 +87,14 @@ exports.getResults = async (req, res, next) => {
 
     const uniqueResults = Array.from(deduped.values()).slice(0, parseInt(limit));
 
-    res.status(200).json({
+    const payload = {
       success: true,
       count: uniqueResults.length,
       results: uniqueResults
-    });
+    };
+    await cache.set(cacheKey, payload, 20);
+
+    res.status(200).json(payload);
   } catch (error) {
     logger.error('Get scanner results error:', error);
     next(error);

@@ -175,57 +175,84 @@ const PORT = process.env.PORT || 5000;
 // Create HTTP server for WebSocket support
 const server = http.createServer(app);
 
+// Database connection helper with retry for Neon autosuspend cold starts
+const authenticateWithRetry = async (maxAttempts = 4, delayMs = 2500) => {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await sequelize.authenticate();
+      return;
+    } catch (err) {
+      const msg = (err.message || '').toLowerCase();
+      // Do not retry quota/auth errors that will never succeed on retry
+      if (msg.includes('exceeded the quota') || msg.includes('password authentication failed')) {
+        throw err;
+      }
+      if (attempt === maxAttempts) {
+        throw err;
+      }
+      logger.warn(`Database connection attempt ${attempt}/${maxAttempts} failed (${err.message}); retrying in ${delayMs}ms...`);
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+  }
+};
+
 // Database connection and server start
 const startServer = async () => {
   try {
     // Test database connection
-    await sequelize.authenticate();
+    await authenticateWithRetry();
     logger.info('Database connection established successfully');
     
     // Pre-sync ENUM migrations (PostgreSQL ENUMs can't be altered via sync)
     // ALTER TYPE ADD VALUE cannot run inside a transaction block
-    try {
-      const [enumExists] = await sequelize.query(
-        `SELECT 1 FROM pg_type WHERE typname = 'enum_TradeJournals_direction'`,
-        { type: sequelize.QueryTypes.SELECT }
-      );
-      if (enumExists) {
-        const pg = await sequelize.connectionManager.getConnection({ type: 'write' });
-        try {
-          await pg.query(`ALTER TYPE "enum_TradeJournals_direction" ADD VALUE IF NOT EXISTS 'long'`);
-          await pg.query(`ALTER TYPE "enum_TradeJournals_direction" ADD VALUE IF NOT EXISTS 'short'`);
-          logger.info('ENUM migration: added long/short to TradeJournals direction');
-        } finally {
-          sequelize.connectionManager.releaseConnection(pg);
+    if (process.env.DB_SYNC_ALTER === 'true') {
+      try {
+        const [enumExists] = await sequelize.query(
+          `SELECT 1 FROM pg_type WHERE typname = 'enum_TradeJournals_direction'`,
+          { type: sequelize.QueryTypes.SELECT }
+        );
+        if (enumExists) {
+          const pg = await sequelize.connectionManager.getConnection({ type: 'write' });
+          try {
+            await pg.query(`ALTER TYPE "enum_TradeJournals_direction" ADD VALUE IF NOT EXISTS 'long'`);
+            await pg.query(`ALTER TYPE "enum_TradeJournals_direction" ADD VALUE IF NOT EXISTS 'short'`);
+            logger.info('ENUM migration: added long/short to TradeJournals direction');
+          } finally {
+            sequelize.connectionManager.releaseConnection(pg);
+          }
         }
-      }
 
-      const [tradesTfEnum] = await sequelize.query(
-        `SELECT 1 FROM pg_type WHERE typname = 'enum_Trades_timeframe'`,
-        { type: sequelize.QueryTypes.SELECT }
-      );
-      if (tradesTfEnum) {
-        const pg = await sequelize.connectionManager.getConnection({ type: 'write' });
-        try {
-          await pg.query(`ALTER TYPE "enum_Trades_timeframe" ADD VALUE IF NOT EXISTS '1d'`);
-          await pg.query(`ALTER TYPE "enum_Trades_timeframe" ADD VALUE IF NOT EXISTS 'daily'`);
-          logger.info('ENUM migration: added 1d/daily to Trades timeframe');
-        } finally {
-          sequelize.connectionManager.releaseConnection(pg);
+        const [tradesTfEnum] = await sequelize.query(
+          `SELECT 1 FROM pg_type WHERE typname = 'enum_Trades_timeframe'`,
+          { type: sequelize.QueryTypes.SELECT }
+        );
+        if (tradesTfEnum) {
+          const pg = await sequelize.connectionManager.getConnection({ type: 'write' });
+          try {
+            await pg.query(`ALTER TYPE "enum_Trades_timeframe" ADD VALUE IF NOT EXISTS '1d'`);
+            await pg.query(`ALTER TYPE "enum_Trades_timeframe" ADD VALUE IF NOT EXISTS 'daily'`);
+            logger.info('ENUM migration: added 1d/daily to Trades timeframe');
+          } finally {
+            sequelize.connectionManager.releaseConnection(pg);
+          }
         }
+      } catch (enumErr) {
+        logger.warn('ENUM migration skipped:', enumErr.message);
       }
-    } catch (enumErr) {
-      logger.warn('ENUM migration skipped:', enumErr.message);
     }
 
-    // Sync models (always sync in both dev and production to ensure tables are created)
+    // Sync models (create missing tables without expensive alter introspection on every cold start)
     try {
-      await sequelize.sync({ alter: true });
-      logger.info('Database models synchronized');
+      if (process.env.DB_SYNC_ALTER === 'true') {
+        await sequelize.sync({ alter: true });
+        logger.info('Database models synchronized (alter)');
+      } else {
+        await sequelize.sync();
+        logger.info('Database models synchronized');
+      }
     } catch (syncErr) {
       // Constraint/column-already-exists errors are non-fatal during alter sync
       logger.warn('Database sync warning (non-fatal):', syncErr.message);
-      // Fall back to basic sync (create missing tables only)
       await sequelize.sync();
       logger.info('Database models synchronized (basic)');
     }
