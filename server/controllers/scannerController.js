@@ -3,6 +3,7 @@ const scannerEngine = require('../services/scannerEngine');
 const cache = require('../services/redisCache');
 const logger = require('../utils/logger');
 const { Op } = require('sequelize');
+const { normalizeSignalOutput } = require('../utils/tpLevels');
 
 // @desc    Get all active scanner results
 // @route   GET /api/scanner/results
@@ -85,7 +86,9 @@ exports.getResults = async (req, res, next) => {
       }
     }
 
-    const uniqueResults = Array.from(deduped.values()).slice(0, parseInt(limit));
+    const uniqueResults = Array.from(deduped.values())
+      .slice(0, parseInt(limit))
+      .map(normalizeSignalOutput);
 
     const payload = {
       success: true,

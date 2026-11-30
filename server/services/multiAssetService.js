@@ -15,6 +15,7 @@ const marketDataService = require('./marketDataService');
 const IndicatorEngine = require('./indicatorEngine');
 const cache = require('./redisCache');
 const wsService = require('./websocketService');
+const { normalizeSignalOutput } = require('../utils/tpLevels');
 
 class MultiAssetService {
   constructor() {
@@ -328,7 +329,7 @@ class MultiAssetService {
     });
 
     const mapped = signals.map(s => {
-      const item = s.toJSON ? s.toJSON() : { ...s };
+      const item = normalizeSignalOutput(s);
       item.category = this.getAssetCategory(item.asset);
       return item;
     });

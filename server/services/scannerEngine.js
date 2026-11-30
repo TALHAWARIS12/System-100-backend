@@ -2,6 +2,7 @@ const axios = require('axios');
 const { ScannerResult, ScannerConfig, DataSource, User, Candle, Signal } = require('../models');
 const logger = require('../utils/logger');
 const { sendSignalNotification } = require('../utils/emailService');
+const { normalizeTakeProfits } = require('../utils/tpLevels');
 
 class ScannerEngine {
   constructor() {
@@ -1435,30 +1436,20 @@ class ScannerEngine {
       const expiresAt = new Date();
       expiresAt.setHours(expiresAt.getHours() + 24);
 
-      // Calculate TP2 and TP3 if not provided
-      let tp2 = signal.takeProfit2;
-      let tp3 = signal.takeProfit3;
-      
-      if (!tp2 || !tp3) {
-        // Calculate based on risk/reward ratio
-        const riskAmount = Math.abs(signal.entry - signal.stopLoss);
-        
-        if (!tp2) {
-          if (signal.type === 'buy') {
-            tp2 = signal.entry + (riskAmount * 1.5); // 1.5x risk for TP2
-          } else {
-            tp2 = signal.entry - (riskAmount * 1.5);
-          }
-        }
-        
-        if (!tp3) {
-          if (signal.type === 'buy') {
-            tp3 = signal.entry + (riskAmount * 2.5); // 2.5x risk for TP3
-          } else {
-            tp3 = signal.entry - (riskAmount * 2.5);
-          }
-        }
-      }
+      // Calculate/validate TP1, TP2, TP3 so they are always strictly ordered in the trade direction
+      // (BUY: entry < TP1 < TP2 < TP3; SELL: entry > TP1 > TP2 > TP3)
+      const {
+        takeProfit: tp1,
+        takeProfit2: tp2,
+        takeProfit3: tp3
+      } = normalizeTakeProfits({
+        direction: signal.type,
+        entry: signal.entry,
+        stopLoss: signal.stopLoss,
+        takeProfit: signal.takeProfit,
+        takeProfit2: signal.takeProfit2,
+        takeProfit3: signal.takeProfit3
+      }, { fillMissing: true });
 
       const savedSignal = await ScannerResult.create({
         pair,
@@ -1466,7 +1457,7 @@ class ScannerEngine {
         signalType: signal.type,
         entry: signal.entry,
         stopLoss: signal.stopLoss,
-        takeProfit: signal.takeProfit,
+        takeProfit: tp1,
         takeProfit2: tp2,
         takeProfit3: tp3,
         pattern: signal.pattern || strategyName, // Use pattern name if provided, else use strategy name
@@ -1477,7 +1468,7 @@ class ScannerEngine {
         expiresAt
       });
 
-      logger.info(`Signal saved: ${signal.type} ${pair} @ ${signal.entry} (TP1: ${signal.takeProfit}, TP2: ${tp2}, TP3: ${tp3})`);
+      logger.info(`Signal saved: ${signal.type} ${pair} @ ${signal.entry} (TP1: ${tp1}, TP2: ${tp2}, TP3: ${tp3})`);
 
       // Mirror to Signal table so Trades Hub also receives it
       const { Signal } = require('../models');
@@ -1487,7 +1478,7 @@ class ScannerEngine {
         direction: signal.type,
         entry: signal.entry,
         stopLoss: signal.stopLoss,
-        takeProfit: signal.takeProfit,
+        takeProfit: tp1,
         takeProfit2: tp2,
         takeProfit3: tp3,
         pattern: signal.pattern || strategyName,

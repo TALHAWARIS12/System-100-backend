@@ -6,6 +6,7 @@ const goldScannerService = require('../services/goldScannerService');
 const { ScannerResult } = require('../models');
 const { Op } = require('sequelize');
 const logger = require('../utils/logger');
+const { normalizeSignalOutput } = require('../utils/tpLevels');
 
 // @desc    Get current gold scanner state
 // @route   GET /api/gold-scanner/state
@@ -92,7 +93,9 @@ exports.getSignals = async (req, res, next) => {
       }
     }
 
-    const uniqueSignals = Array.from(deduped.values()).slice(0, parseInt(limit, 10));
+    const uniqueSignals = Array.from(deduped.values())
+      .slice(0, parseInt(limit, 10))
+      .map(normalizeSignalOutput);
 
     res.json({ success: true, signals: uniqueSignals });
   } catch (error) {
